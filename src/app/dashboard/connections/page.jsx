@@ -9,6 +9,7 @@ import {
   Input,
   Modal,
   Popconfirm,
+  QRCode,
   Select,
   Space,
   Switch,
@@ -18,7 +19,7 @@ import {
 } from 'antd';
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import dayjs from 'dayjs';
 
 import { outdoorUnits } from '@/lib/aircon';
@@ -34,11 +35,14 @@ const PREFS_KEY = 'eq.dashboard';
 
 // Providers whose credentials are managed here. SP Digital runs on a shared
 // Equilux login; older SP rows without an account stay read-only (eq-ai-seeded).
+// Smart Life is the owner's own Tuya account, linked here by a QR they scan:
+// the fallback for devices that can't be paired in the Equilux app (the default).
 const PROVIDERS = [
   { value: 'fusionsolar', label: 'FusionSolar' },
   { value: 'sp_digital', label: 'SP Digital' },
   { value: 'wallbox', label: 'Wallbox' },
   { value: 'daikin', label: 'Daikin' },
+  { value: 'tuya', label: 'Smart Life' },
 ];
 const PROVIDER_LABELS = Object.fromEntries(PROVIDERS.map((p) => [p.value, p.label]));
 // Run on Equilux's shared (aggregated) logins: new accounts default to aggregated.
@@ -64,6 +68,12 @@ const CREDENTIAL_FIELDS = {
   ],
 };
 
+// Smart Life QR: how often to ask whether it was scanned, and how long to show
+// it (the app's own values, eq-client connect_device_screen.dart; eq-ai holds a
+// scan for 10 min, so one approved near the end still saves).
+const QR_POLL_MS = 3000;
+const QR_LIFETIME_MS = 5 * 60 * 1000;
+
 // DRF list endpoints may or may not be paginated.
 const rows = (data) => (Array.isArray(data) ? data : data?.results ?? []);
 
@@ -76,17 +86,120 @@ const STATUS_COLORS = {
   revoked: 'default',
 };
 
+/** Link an owner's Smart Life account: their User Code (in the Smart Life app)
+ *  → a QR they scan and approve in Smart Life. Calls `onScanned({user_code,
+ *  qr_token})` once approved, or `onScanned(null)` when a new QR replaces it;
+ *  the account is then saved with those credentials by this same admin (eq-hub
+ *  admin_apis: eq-ai hands the scan only to whoever started the QR). */
+function SmartLifeQr({ onScanned }) {
+  const [userCode, setUserCode] = useState('');
+  const [qr, setQr] = useState(null); // { userCode, qrToken, value }
+  const [expired, setExpired] = useState(false);
+  const [scanned, setScanned] = useState(false);
+
+  const start = useMutation({
+    mutationFn: (code) => mutateJson(`${ACCOUNTS_URL}/qr-login`, 'POST', { provider: 'tuya', user_code: code }),
+    onSuccess: (data, code) => {
+      setQr({ userCode: code, qrToken: data.qr_token, value: data.qr });
+      setExpired(false);
+      setScanned(false);
+      onScanned(null);
+    },
+  });
+
+  const status = useQuery({
+    queryKey: ['smart-life-qr', qr?.qrToken],
+    queryFn: () =>
+      mutateJson(`${ACCOUNTS_URL}/qr-login-status`, 'POST', {
+        provider: 'tuya',
+        user_code: qr.userCode,
+        qr_token: qr.qrToken,
+      }),
+    enabled: Boolean(qr) && !expired && !scanned,
+    // eq-hub's 400 means eq-ai refused the code (expired or unknown): asking
+    // again won't change that, so stop until a new QR.
+    refetchInterval: (query) => {
+      const s = query.state.error?.status;
+      return s >= 400 && s < 500 ? false : QR_POLL_MS;
+    },
+    retry: false,
+  });
+
+  // A scan belongs to the QR on screen: drop it when this unmounts (provider
+  // switched away from Smart Life), so it can't be saved under another label.
+  useEffect(() => () => onScanned(null), [onScanned]);
+
+  useEffect(() => {
+    if (!qr || scanned || !status.data?.scanned) return;
+    setScanned(true);
+    onScanned({ user_code: qr.userCode, qr_token: qr.qrToken });
+  }, [qr, scanned, status.data, onScanned]);
+
+  // At the end, ask once more so a scan approved since the last poll counts.
+  const { refetch } = status;
+  useEffect(() => {
+    if (!qr || scanned) return undefined;
+    const id = setTimeout(() => refetch().finally(() => setExpired(true)), QR_LIFETIME_MS);
+    return () => clearTimeout(id);
+  }, [qr, scanned, refetch]);
+
+  const code = userCode.trim();
+  const message = scanned
+    ? 'Scanned. Save to link the account.'
+    : expired
+      ? 'Expired. Refresh for a new code.'
+      : 'Send this to the owner to scan in the Smart Life app and approve. Waiting for the scan…';
+
+  return (
+    <Space direction="vertical" style={{ width: '100%', marginTop: 8 }}>
+      <Space.Compact style={{ width: '100%' }}>
+        <Input
+          placeholder="Owner's Smart Life User Code"
+          value={userCode}
+          onChange={(e) => setUserCode(e.target.value)}
+          autoComplete="off"
+        />
+        <Button onClick={() => start.mutate(code)} disabled={!code} loading={start.isPending}>
+          {qr ? 'New QR' : 'Show QR'}
+        </Button>
+      </Space.Compact>
+      {start.isError && <Alert type="error" showIcon message={start.error.message} />}
+      {qr && (
+        <Space direction="vertical" align="center" style={{ width: '100%' }}>
+          <QRCode
+            value={qr.value}
+            size={200}
+            status={scanned ? 'scanned' : expired ? 'expired' : 'active'}
+            onRefresh={() => start.mutate(qr.userCode)}
+          />
+          <Text type={scanned ? 'success' : 'secondary'}>{message}</Text>
+        </Space>
+      )}
+      {status.isError && !scanned && <Alert type="error" showIcon message={status.error.message} />}
+    </Space>
+  );
+}
+
 /** Create/edit a provider account. Credentials are required on create; on edit
- *  they're only sent when every field is filled in. */
+ *  they're only sent when every field is filled in (Smart Life: when a new QR
+ *  was scanned, which re-links the account). */
 function AccountModal({ open, account, onClose }) {
   const { message } = App.useApp();
   const queryClient = useQueryClient();
   const [form] = Form.useForm();
   const provider = Form.useWatch('provider', form);
   const editing = Boolean(account);
+  const [scan, setScan] = useState(null); // Smart Life: { user_code, qr_token }
+  const [scanMissing, setScanMissing] = useState(false);
+  const onScanned = useCallback((s) => {
+    setScan(s);
+    if (s) setScanMissing(false);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
+    setScan(null);
+    setScanMissing(false);
     form.resetFields();
     form.setFieldsValue(
       account
@@ -114,6 +227,21 @@ function AccountModal({ open, account, onClose }) {
   });
 
   const onFinish = (values) => {
+    if (values.provider === 'tuya') {
+      if (!editing && !scan) {
+        setScanMissing(true);
+        return;
+      }
+      save.mutate({
+        provider: 'tuya',
+        label: values.label,
+        aggregated: false,
+        base_url: '',
+        invite_email: '',
+        ...(scan ? { credentials: scan } : {}),
+      });
+      return;
+    }
     const fields = CREDENTIAL_FIELDS[values.provider] ?? [];
     const creds = values.credentials ?? {};
     const filled = fields.filter((f) => creds[f.name]?.trim());
@@ -155,17 +283,21 @@ function AccountModal({ open, account, onClose }) {
         <Form.Item name="label" label="Label" rules={[{ required: true }]}>
           <Input placeholder="e.g. Equilux installer account" />
         </Form.Item>
-        <Form.Item
-          name="aggregated"
-          label="Aggregated (one account covering many homes)"
-          valuePropName="checked"
-        >
-          {/* SP Digital only runs on the shared login. */}
-          <Switch disabled={provider === 'sp_digital'} />
-        </Form.Item>
-        <Form.Item name="base_url" label="Base URL">
-          <Input placeholder="https://…" />
-        </Form.Item>
+        {provider !== 'tuya' && (
+          <>
+            <Form.Item
+              name="aggregated"
+              label="Aggregated (one account covering many homes)"
+              valuePropName="checked"
+            >
+              {/* SP Digital only runs on the shared login. */}
+              <Switch disabled={provider === 'sp_digital'} />
+            </Form.Item>
+            <Form.Item name="base_url" label="Base URL">
+              <Input placeholder="https://…" />
+            </Form.Item>
+          </>
+        )}
         {provider === 'sp_digital' && (
           <Form.Item
             name="invite_email"
@@ -177,8 +309,18 @@ function AccountModal({ open, account, onClose }) {
           </Form.Item>
         )}
         <Text type="secondary">
-          {editing ? 'Credentials — leave blank to keep the current ones.' : 'Credentials'}
+          {provider === 'tuya'
+            ? editing
+              ? 'Smart Life login: scan a new QR to re-link it, or leave it to keep the current one.'
+              : 'Smart Life login: show a QR for the owner to scan.'
+            : editing
+              ? 'Credentials — leave blank to keep the current ones.'
+              : 'Credentials'}
         </Text>
+        {provider === 'tuya' && <SmartLifeQr onScanned={onScanned} />}
+        {provider === 'tuya' && scanMissing && (
+          <Alert type="error" showIcon message="Show a QR and wait for the owner to scan it first." style={{ marginTop: 8 }} />
+        )}
         {(CREDENTIAL_FIELDS[provider] ?? []).map((f) => (
           <Form.Item
             key={`${provider}-${f.name}`}
