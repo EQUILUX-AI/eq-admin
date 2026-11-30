@@ -116,9 +116,18 @@ function SmartLifeQr({ onScanned }) {
         qr_token: qr.qrToken,
       }),
     enabled: Boolean(qr) && !expired && !scanned,
-    refetchInterval: QR_POLL_MS,
+    // eq-hub's 400 means eq-ai refused the code (expired or unknown): asking
+    // again won't change that, so stop until a new QR.
+    refetchInterval: (query) => {
+      const s = query.state.error?.status;
+      return s >= 400 && s < 500 ? false : QR_POLL_MS;
+    },
     retry: false,
   });
+
+  // A scan belongs to the QR on screen: drop it when this unmounts (provider
+  // switched away from Smart Life), so it can't be saved under another label.
+  useEffect(() => () => onScanned(null), [onScanned]);
 
   useEffect(() => {
     if (!qr || scanned || !status.data?.scanned) return;
