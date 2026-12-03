@@ -147,7 +147,13 @@ export default function TariffPlansPage() {
       <Table rowKey="id" loading={plans.isLoading} dataSource={plans.data ?? []} columns={columns} pagination={false} />
       {creating ? <NewPlanModal onClose={() => setCreating(false)} onSaved={refresh} /> : null}
       {open ? (
-        <PlanDrawer plan={open} onClose={() => setOpenId(null)} update={update} onSaved={refresh} />
+        <PlanDrawer
+          plan={open}
+          countryHasDefault={(plans.data ?? []).some((p) => p.country === open.country && p.is_default)}
+          onClose={() => setOpenId(null)}
+          update={update}
+          onSaved={refresh}
+        />
       ) : null}
     </Card>
   );
@@ -184,7 +190,7 @@ function NewPlanModal({ onClose, onSaved }) {
         </Form.Item>
         <RateInputs />
         <Form.Item name="is_default" valuePropName="checked"
-          extra="Homes that never picked a plan are priced with the default, including past days.">
+          extra="Only for a country with no default yet. Homes that never picked a plan are priced with it, past days included, and it can't be changed later.">
           <Checkbox>Make it the country&apos;s default</Checkbox>
         </Form.Item>
       </Form>
@@ -192,7 +198,7 @@ function NewPlanModal({ onClose, onSaved }) {
   );
 }
 
-function PlanDrawer({ plan, onClose, update, onSaved }) {
+function PlanDrawer({ plan, countryHasDefault, onClose, update, onSaved }) {
   const { message } = App.useApp();
   const [details] = Form.useForm();
   const [rates] = Form.useForm();
@@ -226,15 +232,18 @@ function PlanDrawer({ plan, onClose, update, onSaved }) {
               onChange={(offered) => save({ offered })} />
             <Text>{plan.is_default ? 'Offered (the default always is)' : 'Offered in the app'}</Text>
           </Space>
-          {plan.is_default ? <Tag color="blue">Default for {plan.country}</Tag> : (
+          {plan.is_default ? <Tag color="blue">Default for {plan.country}</Tag> : null}
+          {/* The default is set once: homes that never picked are priced with it on
+              every day, so moving it would re-price their past. */}
+          {!plan.is_default && !countryHasDefault ? (
             <Popconfirm
               title={`Make this ${plan.country}'s default?`}
-              description="Homes that never picked a plan are priced with it, including past days."
+              description="Homes that never picked a plan are priced with it, past days included. It can't be changed later."
               onConfirm={() => save({ is_default: true, offered: true })}
             >
               <Button>Make default</Button>
             </Popconfirm>
-          )}
+          ) : null}
         </Space>
       </Form>
 
