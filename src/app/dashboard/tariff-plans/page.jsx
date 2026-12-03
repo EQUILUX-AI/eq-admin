@@ -1,8 +1,8 @@
 'use client';
 
 import {
-  App, Button, Card, Checkbox, DatePicker, Drawer, Form, Input, InputNumber, Modal, Popconfirm,
-  Select, Space, Switch, Table, Tag, Typography,
+  Alert, App, Button, Card, Checkbox, DatePicker, Drawer, Form, Input, InputNumber, Modal,
+  Popconfirm, Select, Space, Switch, Table, Tag, Typography,
 } from 'antd';
 import { PlusOutlined } from '@ant-design/icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -15,7 +15,7 @@ const { Title, Text } = Typography;
 
 const PLANS_URL = '/api/hub/admin/tariff-plans';
 
-/** Rates are stored per kWh before tax; shown with tax, as the app shows them. */
+/** A rate to 4 decimals; columns say whether it is before or incl. tax. */
 const money = (v, currency) => (v == null ? '—' : `${currency} ${Number(v).toFixed(4)}`);
 
 /** Form values -> the rate fields eq-hub forwards (tax typed as a percentage). */
@@ -34,12 +34,19 @@ function rateFields(v) {
 /** The rate inputs shared by "New plan" and "New rates from a date". */
 function RateInputs() {
   const number = { min: 0, step: 0.0001, style: { width: '100%' } };
+  const from = Form.useWatch('effective_from', Form.useFormInstance());
+  const past = from && from.isBefore(dayjs(), 'day');
   return (
     <>
       <Form.Item name="effective_from" label="Rates start on" rules={[{ required: true }]}
         extra="Homes on the plan are priced with these rates from this day. Earlier days keep the rates they had.">
         <DatePicker style={{ width: '100%' }} />
       </Form.Item>
+      {past ? (
+        <Alert type="warning" showIcon style={{ marginBottom: 16 }}
+          message="This date is in the past"
+          description="Every home on the plan is re-priced from that day: past figures in the app change. Use it only to correct wrong rates." />
+      ) : null}
       <Space.Compact block>
         <Form.Item name="currency" label="Currency" rules={[{ required: true, len: 3 }]} style={{ width: 120 }}>
           <Input placeholder="SGD" />
@@ -144,6 +151,9 @@ export default function TariffPlansPage() {
         </div>
         <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreating(true)}>New plan</Button>
       </Space>
+      {plans.isError ? (
+        <Alert type="error" showIcon style={{ marginBottom: 16 }} message="Couldn't load the plans" description={plans.error.message} />
+      ) : null}
       <Table rowKey="id" loading={plans.isLoading} dataSource={plans.data ?? []} columns={columns} pagination={false} />
       {creating ? <NewPlanModal onClose={() => setCreating(false)} onSaved={refresh} /> : null}
       {open ? (
@@ -175,8 +185,9 @@ function NewPlanModal({ onClose, onSaved }) {
   });
   return (
     <Modal open title="New tariff plan" width={640} onCancel={onClose} okText="Create plan"
-      confirmLoading={create.isPending} onOk={() => form.validateFields().then(create.mutate)}>
-      <Form form={form} layout="vertical" initialValues={{ country: 'SG', ...rateDefaults(null) }}>
+      confirmLoading={create.isPending} onOk={() => form.submit()}>
+      <Form form={form} layout="vertical" initialValues={{ country: 'SG', ...rateDefaults(null) }}
+        onFinish={create.mutate}>
         <Space.Compact block>
           <Form.Item name="country" label="Country" rules={[{ required: true, len: 2 }]} style={{ width: 120 }}>
             <Input placeholder="SG" />
@@ -210,9 +221,9 @@ function PlanDrawer({ plan, countryHasDefault, onClose, update, onSaved }) {
   const save = (body) => update.mutate({ id: plan.id, ...body });
   const revisionColumns = [
     { title: 'From', dataIndex: 'effective_from', render: (v) => dayjs(v).format('D MMM YYYY') },
-    { title: 'Import', render: (_, r) => money(r.import_rate, r.currency) },
+    { title: 'Import before tax', render: (_, r) => money(r.import_rate, r.currency) },
     { title: 'Export', render: (_, r) => money(r.export_rate, r.currency) },
-    { title: 'Fixed', render: (_, r) => (r.fixed_charge ? `${money(r.fixed_charge, r.currency)} / ${r.fixed_charge_period}` : '—') },
+    { title: 'Fixed before tax', render: (_, r) => (r.fixed_charge ? `${money(r.fixed_charge, r.currency)} / ${r.fixed_charge_period}` : '—') },
     { title: 'Tax', render: (_, r) => `${Math.round(r.tax_rate * 10000) / 100}%` },
   ];
 
