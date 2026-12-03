@@ -15,6 +15,7 @@ const NAV = [
   { href: '/dashboard', label: 'Dashboard' },
   { href: '/dashboard/connections', label: 'Connections' },
   { href: '/dashboard/report-templates', label: 'Report templates' },
+  { href: '/dashboard/tariff-plans', label: 'Tariff plans' },
   { href: '/dashboard/users', label: 'Users', superadminOnly: true },
 ];
 
