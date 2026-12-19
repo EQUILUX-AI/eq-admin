@@ -19,7 +19,7 @@ import {
 } from 'antd';
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import dayjs from 'dayjs';
 
 import { outdoorUnits } from '@/lib/aircon';
@@ -89,9 +89,10 @@ const STATUS_COLORS = {
 /** Link an owner's Smart Life account: their User Code (in the Smart Life app)
  *  → a QR they scan and approve in Smart Life. Calls `onScanned({user_code,
  *  qr_token})` once approved, or `onScanned(null)` when a new QR replaces it;
- *  the account is then saved with those credentials by this same admin (eq-hub
- *  admin_apis: eq-ai hands the scan only to whoever started the QR). */
-function SmartLifeQr({ onScanned }) {
+ *  the dialog then saves the account with those credentials by itself, as this
+ *  same admin (eq-hub admin_apis: eq-ai hands the scan only to whoever started
+ *  the QR). `onWaiting(true)` while a QR is on screen and not yet approved. */
+function SmartLifeQr({ onScanned, onWaiting }) {
   const [userCode, setUserCode] = useState('');
   const [qr, setQr] = useState(null); // { userCode, qrToken, value }
   const [expired, setExpired] = useState(false);
@@ -130,6 +131,12 @@ function SmartLifeQr({ onScanned }) {
   useEffect(() => () => onScanned(null), [onScanned]);
 
   useEffect(() => {
+    // A refused code (eq-hub 400) is dead too: polling stops, nothing to wait for.
+    onWaiting(Boolean(qr) && !scanned && !expired && !status.isError);
+  }, [qr, scanned, expired, status.isError, onWaiting]);
+  useEffect(() => () => onWaiting(false), [onWaiting]);
+
+  useEffect(() => {
     if (!qr || scanned || !status.data?.scanned) return;
     setScanned(true);
     onScanned({ user_code: qr.userCode, qr_token: qr.qrToken });
@@ -145,7 +152,7 @@ function SmartLifeQr({ onScanned }) {
 
   const code = userCode.trim();
   const message = scanned
-    ? 'Scanned. Save to link the account.'
+    ? 'Scanned. Saving the account…'
     : expired
       ? 'Expired. Refresh for a new code.'
       : 'Send this to the owner to scan in the Smart Life app and approve. Waiting for the scan…';
@@ -191,6 +198,10 @@ function AccountModal({ open, account, onClose }) {
   const editing = Boolean(account);
   const [scan, setScan] = useState(null); // Smart Life: { user_code, qr_token }
   const [scanMissing, setScanMissing] = useState(false);
+  const [qrWaiting, setQrWaiting] = useState(false);
+  // One save at a time: the scan's auto-submit and a Save click can both reach
+  // onFinish before save.isPending re-renders, which would POST twice.
+  const saving = useRef(false);
   const onScanned = useCallback((s) => {
     setScan(s);
     if (s) setScanMissing(false);
@@ -200,6 +211,7 @@ function AccountModal({ open, account, onClose }) {
     if (!open) return;
     setScan(null);
     setScanMissing(false);
+    setQrWaiting(false);
     form.resetFields();
     form.setFieldsValue(
       account
@@ -215,23 +227,41 @@ function AccountModal({ open, account, onClose }) {
   }, [open, account, form]);
 
   const save = useMutation({
+    onSettled: () => {
+      saving.current = false;
+    },
     mutationFn: (body) =>
       editing
         ? mutateJson(`${ACCOUNTS_URL}/${account.id}`, 'PATCH', body)
         : mutateJson(ACCOUNTS_URL, 'POST', body),
-    onSuccess: () => {
-      message.success(editing ? 'Account updated' : 'Account created');
+    onSuccess: (_, body) => {
+      message.success(
+        body.provider === 'tuya' && body.credentials
+          ? 'Smart Life account linked'
+          : editing ? 'Account updated' : 'Account created',
+      );
       queryClient.invalidateQueries({ queryKey: ['provider-accounts'] });
       onClose();
     },
   });
 
+  // A Smart Life scan saves the account as soon as it's approved: no Save to
+  // press (an early Save used to keep the old login and still say "updated").
+  // A new account missing its label stops at the form's error; Save then.
+  useEffect(() => {
+    if (scan) form.submit();
+  }, [scan, form]);
+
   const onFinish = (values) => {
+    if (saving.current) return;
     if (values.provider === 'tuya') {
-      if (!editing && !scan) {
+      // A QR is on screen but not approved yet: saving now would keep the old
+      // login. The scan saves by itself once approved.
+      if ((!editing || qrWaiting) && !scan) {
         setScanMissing(true);
         return;
       }
+      saving.current = true;
       save.mutate({
         provider: 'tuya',
         label: values.label,
@@ -258,6 +288,7 @@ function AccountModal({ open, account, onClose }) {
       form.setFields([{ name: ['credentials', fields[0].name], errors: ['Fill in every credential field, or none to keep the current ones.'] }]);
       return;
     }
+    saving.current = true;
     save.mutate(body);
   };
 
@@ -311,15 +342,24 @@ function AccountModal({ open, account, onClose }) {
         <Text type="secondary">
           {provider === 'tuya'
             ? editing
-              ? 'Smart Life login: scan a new QR to re-link it, or leave it to keep the current one.'
-              : 'Smart Life login: show a QR for the owner to scan.'
+              ? 'Smart Life login: show a new QR to re-link it (it saves once the owner approves), or leave it to keep the current one.'
+              : 'Smart Life login: show a QR for the owner to scan. The account saves once they approve it.'
             : editing
               ? 'Credentials — leave blank to keep the current ones.'
               : 'Credentials'}
         </Text>
-        {provider === 'tuya' && <SmartLifeQr onScanned={onScanned} />}
+        {provider === 'tuya' && <SmartLifeQr onScanned={onScanned} onWaiting={setQrWaiting} />}
         {provider === 'tuya' && scanMissing && (
-          <Alert type="error" showIcon message="Show a QR and wait for the owner to scan it first." style={{ marginTop: 8 }} />
+          <Alert
+            type="error"
+            showIcon
+            message={
+              qrWaiting
+                ? 'Waiting for the owner to approve the QR. The account saves by itself once they do.'
+                : 'Show a QR and wait for the owner to scan it first.'
+            }
+            style={{ marginTop: 8 }}
+          />
         )}
         {(CREDENTIAL_FIELDS[provider] ?? []).map((f) => (
           <Form.Item
